@@ -1,6 +1,7 @@
 import Foundation
 import NetworkExtension
 import Combine
+import Security
 
 @MainActor
 final class VPNManager: ObservableObject {
@@ -9,44 +10,51 @@ final class VPNManager: ObservableObject {
     @Published var lastError: String?
 
     private let configurationKey = "ReksaVPNConfiguration"
-    private var manager: NETunnelProviderManager?
+    private let keychainService = "com.reksa.ReksaVPN.ikev2"
+    private let manager = NEVPNManager.shared()
+    private var statusObserver: NSObjectProtocol?
 
     init() {
-        loadConfiguration()
-        Task {
-            await loadManager()
-        }
+        migrateAndLoadConfiguration()
+        observe(manager)
+        Task { await loadManager() }
     }
 
     var configuration: VPNConfiguration {
         get {
-            guard let data = UserDefaults.standard.data(forKey: configurationKey),
-                  let saved = try? JSONDecoder().decode(VPNConfiguration.self, from: data) else {
-                return .default
-            }
+            var saved = loadStoredConfiguration()
+            saved.password = readKeychainString(account: "password") ?? ""
+            saved.sharedSecret = readKeychainString(account: "shared-secret") ?? ""
             return saved
         }
         set {
-            if let data = try? JSONEncoder().encode(newValue) {
+            do {
+                try storeKeychainString(newValue.password, account: "password")
+                try storeKeychainString(newValue.sharedSecret, account: "shared-secret")
+                var safe = newValue
+                safe.password = ""
+                safe.sharedSecret = ""
+                let data = try JSONEncoder().encode(safe)
                 UserDefaults.standard.set(data, forKey: configurationKey)
+            } catch {
+                lastError = "Gagal menyimpan kredensial ke Keychain: \(error.localizedDescription)"
             }
         }
     }
 
     func loadManager() async {
         do {
-            let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-            let manager = managers.first ?? NETunnelProviderManager()
-            self.manager = manager
-            observe(manager)
+            try await manager.loadFromPreferences()
+            status = manager.connection.status
         } catch {
             lastError = error.localizedDescription
         }
     }
 
     func connect() async {
-        guard configuration.isValid else {
-            lastError = "Complete all VPN configuration fields."
+        let current = configuration
+        guard current.isValid else {
+            lastError = "Lengkapi alamat server, remote identifier, username, password, dan shared secret."
             return
         }
 
@@ -55,103 +63,49 @@ final class VPNManager: ObservableObject {
         defer { isBusy = false }
 
         do {
-            let manager = try await prepareManager()
-            try await manager.saveToPreferences()
             try await manager.loadFromPreferences()
 
+            let ikev2 = NEVPNProtocolIKEv2()
+            ikev2.serverAddress = current.serverAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+            ikev2.remoteIdentifier = current.remoteIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            ikev2.username = current.username
+            ikev2.authenticationMethod = .sharedSecret
+            ikev2.sharedSecretReference = try persistentKeychainReference(account: "shared-secret")
+            ikev2.passwordReference = try persistentKeychainReference(account: "password")
+            ikev2.useExtendedAuthentication = true
+            ikev2.disconnectOnSleep = false
+            ikev2.enablePFS = true
+            ikev2.enableDeadPeerDetection = true
+
+            manager.localizedDescription = "Reksa VPN"
+            manager.protocolConfiguration = ikev2
+            manager.isEnabled = true
+            manager.isOnDemandEnabled = current.enabledOnDemand
+            manager.onDemandRules = current.enabledOnDemand
+                ? [NEOnDemandRuleConnect()]
+                : []
+
+            try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
             try manager.connection.startVPNTunnel()
+            status = manager.connection.status
         } catch {
             lastError = error.localizedDescription
         }
     }
 
     func disconnect() {
-        manager?.connection.stopVPNTunnel()
-    }
-
-    private func prepareManager() async throws -> NETunnelProviderManager {
-        if manager == nil {
-            await loadManager()
-        }
-
-        let manager = manager ?? NETunnelProviderManager()
-        let protocolConfiguration = NEVPNProtocolIKEv2()
-        protocolConfiguration.serverAddress = configuration.serverAddress
-        protocolConfiguration.remoteIdentifier = configuration.remoteIdentifier
-        protocolConfiguration.username = configuration.username
-        protocolConfiguration.authenticationMethod = .sharedSecret
-        protocolConfiguration.sharedSecretReference = try makeSharedSecretReference()
-        protocolConfiguration.passwordReference = try makePasswordReference()
-        protocolConfiguration.useExtendedAuthentication = true
-        protocolConfiguration.disconnectOnSleep = false
-        protocolConfiguration.enablePFS = true
-        protocolConfiguration.enableDeadPeerDetection = true
-
-        manager.localizedDescription = "Reksa VPN"
-        manager.protocolConfiguration = protocolConfiguration
-        manager.isEnabled = true
-        manager.isOnDemandEnabled = configuration.enabledOnDemand
-        manager.onDemandRules = configuration.enabledOnDemand
-            ? [NEOnDemandRuleEvaluateConnection()]
-            : nil
-        self.manager = manager
-        observe(manager)
-        return manager
-    }
-
-    private func makeSharedSecretReference() throws -> Data {
-        try makeKeychainReference(
-            identifier: "com.reksa.ReksaVPN.shared-secret",
-            value: Data(configuration.sharedSecret.utf8)
-        )
-    }
-
-    private func makePasswordReference() throws -> Data {
-        try makeKeychainReference(
-            identifier: "com.reksa.ReksaVPN.password",
-            value: Data(configuration.password.utf8)
-        )
-    }
-
-    private func makeKeychainReference(identifier: String, value: Data) throws -> Data {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: identifier,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-            kSecValueData as String: value
-        ]
-
-        SecItemDelete(query)
-        let result = SecItemAdd(query as CFDictionary, nil)
-        guard result == errSecSuccess else {
-            throw NSError(
-                domain: NSOSStatusErrorDomain,
-                code: Int(result),
-                userInfo: [NSLocalizedDescriptionKey: "Unable to store the shared secret in the keychain."]
-            )
-        }
-
-        var item: CFTypeRef?
-        let readQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: identifier,
-            kSecReturnPersistentRef as String: true
-        ]
-        guard SecItemCopyMatching(readQuery as CFDictionary, &item) == errSecSuccess,
-              let reference = item as? Data else {
-            throw NSError(
-                domain: NSOSStatusErrorDomain,
-                code: Int(errSecItemNotFound),
-                userInfo: [NSLocalizedDescriptionKey: "Unable to reference the stored shared secret."]
-            )
-        }
-        return reference
-    }
-
-    private func observe(_ manager: NETunnelProviderManager) {
+        manager.connection.stopVPNTunnel()
         status = manager.connection.status
-        NotificationCenter.default.addObserver(
-            forName: NSNotification.Name.NEVPNStatusDidChange,
+    }
+
+    private func observe(_ manager: NEVPNManager) {
+        if let statusObserver {
+            NotificationCenter.default.removeObserver(statusObserver)
+        }
+        status = manager.connection.status
+        statusObserver = NotificationCenter.default.addObserver(
+            forName: .NEVPNStatusDidChange,
             object: manager.connection,
             queue: .main
         ) { [weak self] _ in
@@ -161,7 +115,88 @@ final class VPNManager: ObservableObject {
         }
     }
 
-    private func loadConfiguration() {
-        _ = configuration
+    private func migrateAndLoadConfiguration() {
+        guard let data = UserDefaults.standard.data(forKey: configurationKey),
+              let oldValue = try? JSONDecoder().decode(VPNConfiguration.self, from: data) else {
+            return
+        }
+
+        // Migrate credentials from the previous plaintext UserDefaults record to Keychain.
+        do {
+            if !oldValue.password.isEmpty {
+                try storeKeychainString(oldValue.password, account: "password")
+            }
+            if !oldValue.sharedSecret.isEmpty {
+                try storeKeychainString(oldValue.sharedSecret, account: "shared-secret")
+            }
+            var safe = oldValue
+            safe.password = ""
+            safe.sharedSecret = ""
+            UserDefaults.standard.set(try JSONEncoder().encode(safe), forKey: configurationKey)
+        } catch {
+            lastError = "Migrasi kredensial ke Keychain gagal: \(error.localizedDescription)"
+        }
+    }
+
+    private func loadStoredConfiguration() -> VPNConfiguration {
+        guard let data = UserDefaults.standard.data(forKey: configurationKey),
+              let saved = try? JSONDecoder().decode(VPNConfiguration.self, from: data) else {
+            return .default
+        }
+        return saved
+    }
+
+    private func storeKeychainString(_ value: String, account: String) throws {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+        guard !value.isEmpty else { return }
+
+        var item = query
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        item[kSecValueData as String] = Data(value.utf8)
+        let result = SecItemAdd(item as CFDictionary, nil)
+        guard result == errSecSuccess else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(result))
+        }
+    }
+
+    private func readKeychainString(account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private func persistentKeychainReference(account: String) throws -> Data {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: account,
+            kSecReturnPersistentRef as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let reference = result as? Data else {
+            throw NSError(
+                domain: NSOSStatusErrorDomain,
+                code: Int(status),
+                userInfo: [NSLocalizedDescriptionKey: "Kredensial tidak ditemukan di Keychain."]
+            )
+        }
+        return reference
     }
 }
