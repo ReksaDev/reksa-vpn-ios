@@ -75,7 +75,6 @@ final class VPNManager: ObservableObject {
             ikev2.useExtendedAuthentication = true
             ikev2.disconnectOnSleep = false
             ikev2.enablePFS = true
-            ikev2.enableDeadPeerDetection = true
 
             manager.localizedDescription = "Reksa VPN"
             manager.protocolConfiguration = ikev2
