@@ -1,0 +1,30 @@
+name: iOS Build
+
+on:
+  push:
+    branches:
+      - main
+      - feat/dual-vpn-architecture
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  build-ios-simulator:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Build ReksaVPN for iOS Simulator
+        run: |
+          xcodebuild \
+            -project ReksaVPN.xcodeproj \
+            -scheme ReksaVPN \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            build
